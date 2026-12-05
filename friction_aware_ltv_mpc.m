@@ -1,22 +1,14 @@
 function ME597_Phase3_Final
 % ME 597 Phase 3: final friction-aware LTV-MPC and comparison with Phase 2.
-% Builds directly on ME597_Phase2_All.m (Phase 2 "smooth" tuning). Every
-% Phase 3 change is marked [P3]; all other code is the Phase 2 controller.
-%   [P3-1] Combined front/rear tire-utilization constraints in the QP
-%          (affine in the force sequence; 16-sided inscribed rear polygon).
-%   [P3-2] Tire-slack recovery QP if the hard tire-constrained QP fails.
-%   [P3-3] Cross-track steering gain ke = 0.030 -> 0.045 rad/m.
-%   [P3-4] Tuned reactive PI speed controller as a conventional benchmark.
-% Model-matched nominal simulation only; not a formal safety guarantee.
 close all; clc;
 assert(exist('quadprog','file')==2,'Optimization Toolbox (quadprog) is required.');
 
-runDesignStudy = true;    % [P3] ke x tire-target sweep (Experiments 1-2), ~9 extra runs
-runPlantCheck  = true;    % [P3] plant integrated 10x finer than the predictor
-runPITuning    = false;   % [P3] 60-pair PI gain sweep on two development roads (slow)
-nTimingReps    = 3;       % repeated runs of the final MPC for timing statistics
+runDesignStudy = true;    
+runPlantCheck = true;    
+runPITuning = false;   
+nTimingReps = 3;       
 
-%% Parameters (Phase 2 smooth design = starting point)
+%% Parameters
 p = struct('m',1500,'Iz',2500,'lf',1.2,'lr',1.6,'B',12,'C',1.15,'g',9.81, ...
     'kappa',0.010,'muHigh',0.80,'muLow',0.35,'patchStart',45,'patchEnd',90, ...
     'transitionWidth',1.5,'usePatch',true,'cruiseSpeed',20,'curveFactor',0.85, ...
@@ -26,22 +18,36 @@ p = struct('m',1500,'Iz',2500,'lf',1.2,'lr',1.6,'B',12,'C',1.15,'g',9.81, ...
     'wv',12,'wey',1,'wepsi',6,'wvy',0.10,'wa',0.10,'wda',5.0, ...
     'wSpeedSlack',100,'wPathSlack',60,'speedTolerance',0.25,'pathTolerance',1.5, ...
     'N',20,'mode','MPC','Kp',NaN,'Ki',NaN, ...
-    'useTireConstraints',false,'etaMax',0.95,'polySides',16, ...   % [P3-1]
-    'wTireSlack',1e5,'qpTol',1e-6,'checkRollout',true);            % [P3-2]
+    'useTireConstraints',false,'etaMax',0.95,'polySides',16, ...   
+    'wTireSlack',1e5,'qpTol',1e-6,'checkRollout',true);            
 p.Fzf = p.m*p.g*p.lr/(p.lf+p.lr);
 p.Fzr = p.m*p.g*p.lf/(p.lf+p.lr);
 p.qpOpts = optimoptions('quadprog','Algorithm','interior-point-convex', ...
     'Display','off','MaxIterations',200);
 
-pPh2 = p;                                                  % Phase 2 smooth benchmark
-pMat = p;    pMat.ke = 0.045;                              % [P3-3] matched steering only
+pPh2 = p;                                          % Phase 2 smooth benchmark
+pMat = p;    pMat.ke = 0.045;                              
 pFin = pMat; pFin.useTireConstraints = true; pFin.etaMax = 0.95;   % final Phase 3 MPC
-pPI  = pMat; pPI.mode = 'PI'; pPI.Kp = 300; pPI.Ki = 25;   % [P3-4] gains from tunePI
+pPI = pMat; pPI.mode = 'PI'; pPI.Kp = 300; pPI.Ki = 25;   
 out = fullfile(pwd,'ME597_Phase3_Results'); if ~exist(out,'dir'), mkdir(out); end
 if runPITuning, [pPI.Kp,pPI.Ki] = tunePI(pMat,out); end
 
-%% Part 1: four-controller comparison on the nominal road
-names = {'Phase2','Matched','Final','PI'}; cfg = {pPh2,pMat,pFin,pPI};
+%% Part 1: preliminary tuning experiment (Table I of the report)
+pAgg  = p; pAgg.wda  = 0.80; pAgg.maxDa  = 0.25;          % aggressive tuning
+pInt  = p; pInt.wda  = 3.00; pInt.maxDa  = 0.15;          % intermediate tuning
+pZero = p; pZero.mode = 'PI'; pZero.Kp = 0; pZero.Ki = 0; % zero rear force baseline
+tun = {'Aggressive','Intermediate','Smooth','Zero'}; tcfg = {pAgg,pInt,pPh2,pZero};
+for i = 1:numel(tun)
+    fprintf('Running preliminary case %s ...\n',tun{i});
+    RT.(tun{i}) = simulateClosedLoop(tcfg{i}); mt(i) = metrics(RT.(tun{i}),tcfg{i}); %#ok<AGROW>
+end
+TT = addvars(struct2table(mt(:)),tun(:),'Before',1,'NewVariableNames','Controller');
+writetable(TT,fullfile(out,'Phase3_PreliminaryTuning.csv'));
+disp('==== PRELIMINARY TUNINGS (Table I) ====');
+disp(TT(:,{'Controller','SpeedRMSE_mps','MaxAbsEy_m','PeakFrontUtil','PeakRearUtil','ForceTV_N'}));
+
+%% Part 2: final controller vs preliminary (smooth), PI and zero force (Table II, Fig. 3)
+names = {'Phase2','Final','PI'}; cfg = {pPh2,pFin,pPI};
 for i = 1:numel(names)
     fprintf('Running %s ...\n',names{i});
     R.(names{i}) = simulateClosedLoop(cfg{i});
@@ -54,15 +60,13 @@ disp(T(:,{'Controller','SpeedRMSE_mps','SpatialSpeedRMSE_mps','MaxAbsEy_m','Late
     'PatchEntry_mps','PeakFrontUtil','PeakRearUtil','RearPctAbove095','ForceTV_N', ...
     'RecoveryQPs','QPFailures','MaxTireSlack','MaxRolloutPeak','TimeTo110m_s'}));
 disp('==== LTV PREDICTION ERROR OVER THE HORIZON (vs nonlinear rollout) ====');
-disp(T(1:3,{'Controller','MaxPredErrVx','MedPredErrVx','MaxPredErrEy','MedPredErrEy'}));
+disp(T(1:2,{'Controller','MaxPredErrVx','MedPredErrVx','MaxPredErrEy','MedPredErrEy'}));
 
-% Reproduction check against the Phase 3 experiment CSVs (timing excluded).
-ref = [1.0478 1.5599 0.8770 0.9340 16042; 1.1004 1.3390 0.9205 0.9638 16240; ...
-       1.0509 1.3801 0.9116 0.9479 15835; 1.8660 2.8756 0.9934 0.9960  2726];
+ref = [1.0478 1.5599 0.8770 0.9340 16042; 1.0509 1.3801 0.9116 0.9479 15835; ...
+       1.8660 2.8756 0.9934 0.9960  2726];
 val = [T.SpeedRMSE_mps T.MaxAbsEy_m T.PeakFrontUtil T.PeakRearUtil T.ForceTV_N];
 fprintf('Max |difference| vs Experiment 3 CSV [RMSE ey front rear TV]:\n'); disp(max(abs(val-ref),[],1));
 
-% Timing: repeat the final MPC (identical trajectories, different wall-clock times).
 tAll = R.Final.tCtrl;
 for r = 2:nTimingReps
     Rr = simulateClosedLoop(pFin); tAll = [tAll Rr.tCtrl]; %#ok<AGROW>
@@ -71,14 +75,19 @@ end
 s = tstats(tAll,p.Ts);
 fprintf('Final MPC x%d: median %.1f | p95 %.1f | max %.1f ms | late %d/%d\n', ...
     nTimingReps,1e3*s(1),1e3*s(2),1e3*s(3),s(4),s(5));
-for i = 1:3
+for i = 1:2
     s = tstats(R.(names{i}).tCtrl,p.Ts);
     fprintf('%-8s median %.1f | p95 %.1f | max %.1f ms | late %d/%d\n',names{i},1e3*s(1:3),s(4),s(5));
 end
 
-plotComparison(R,names,p,out);
+plotFour({RT.Aggressive,RT.Intermediate,R.Phase2,R.Final,R.PI}, ...
+    {'Preliminary (aggressive)','Preliminary (intermediate)','Preliminary (smooth)','Final MPC','Reactive PI'}, ...
+    {{'-','Color',[0.40 0.70 0.95],'LineWidth',1.0},{'--','Color',[0.95 0.60 0.30],'LineWidth',1.0}, ...
+     {'-','Color',[0.45 0.45 0.45],'LineWidth',1.6},{'-','Color',[0.10 0.30 0.75],'LineWidth',1.9}, ...
+     {':','Color',[0.80 0.10 0.15],'LineWidth',1.8}},R.Final,RT.Zero,true,p, ...
+    fullfile(out,'fig_results'));                       % Fig. 3 of the report
 
-%% Part 1b [P3]: plant-predictor mismatch (plant RK4 at 0.002 s, predictor at 0.02 s)
+%% Part 3: plant-predictor mismatch (plant RK4 at 0.002 s, predictor at 0.02 s)
 if runPlantCheck
     for i = 1:numel(names)
         q = cfg{i}; q.hPlant = 0.002; q.checkRollout = false;
@@ -93,7 +102,7 @@ if runPlantCheck
         'PeakFrontUtil','PeakRearUtil','RecoveryQPs','QPFailures'}));
 end
 
-%% Part 2: design study, cross-track gain x tire target (Experiments 1-2)
+%% Part 4: design study, cross-track gain x tire target 
 TD = table();
 if runDesignStudy
     keList = [0.030 0.045 0.060]; etaList = [NaN 0.95 0.90];
@@ -111,10 +120,9 @@ if runDesignStudy
     end
     writetable(TD,fullfile(out,'Phase3_DesignStudy.csv'));
     disp('==== DESIGN STUDY (NaN tire target = no tire constraints) ===='); disp(TD);
-    plotDesign(TD,p,out);
 end
 
-save(fullfile(out,'Phase3_Results.mat'),'p','pPh2','pMat','pFin','pPI','R','T','TD');
+save(fullfile(out,'Phase3_Results.mat'),'p','pPh2','pFin','pPI','R','RT','T','TT','TD');
 fprintf('\nDone. Results in %s\n',out);
 end
 
@@ -130,7 +138,7 @@ abar = zeros(N,1); iErr = 0; completed = true; failureTime = NaN;
 for k = 1:K
     tk = tic; aPrev = 0; if k>1, aPrev = a(k-1); end
     if isPI
-        % [P3-4] Reactive PI on the local speed error (no preview), conditional
+        % Reactive PI on the local speed error (no preview), conditional
         % integration against both the force bound and the slew limit.
         e = speedRef(X(4,k),p)-X(1,k); lim = forceLimit(X(4,k),p);
         lo = max(-lim,aPrev-p.maxDa); hi = min(lim,aPrev+p.maxDa);
@@ -148,7 +156,7 @@ for k = 1:K
         relaxed(k) = d.relaxed; tireSlack(k) = d.slack; affinePeak(k) = d.affinePeak;
         if flag(k) <= 0
             fallback(k) = true; aCmd = aPrev;           % Phase 2 fallback: hold force
-            if p.useTireConstraints                      % [P3-2] ramp toward zero
+            if p.useTireConstraints                      % ramp toward zero
                 aCmd = sign(aPrev)*max(0,abs(aPrev)-p.maxDa);
             end
             fprintf('  WARNING: final QP failed at t=%.2f s; fallback applied.\n',(k-1)*p.Ts);
@@ -160,9 +168,6 @@ for k = 1:K
     a(k) = max(-amax(k),min(amax(k),aCmd));
     if fallback(k) && p.useTireConstraints, abar = repmat(a(k),N,1); end
     tC(k) = toc(tk);
-    % [P3] Diagnostic only (excluded from timing): roll the optimized sequence
-    % through the nonlinear model; record the LTV prediction error over the
-    % horizon and the peak predicted tire utilization.
     if ~isPI && p.checkRollout && flag(k) > 0
         z = X(:,k); pk = 0; e = zeros(6,1);
         for j = 1:N
@@ -175,7 +180,7 @@ for k = 1:K
     end
     [X(:,k+1),tr] = rk4(@(z) dynCL(z,a(k),p), X(:,k), p.Ts, p.hPlant);  % plant (predictor uses hRK4)
     Xd(:,(k-1)*ns+2:k*ns+1) = tr(:,2:end);
-    for j = 1:ns+1           % [P3] utilization on BOTH sides of each force step
+    for j = 1:ns+1           % Utilization on BOTH sides of each force step
         ii = (k-1)*(ns+1)+j;
         [etaBoth(1,ii),etaBoth(2,ii),qBoth(1,ii),qBoth(2,ii)] = tireUtil(tr(:,j),a(k),p);
         tBoth(ii) = (k-1)*p.Ts+(j-1)*p.Ts/ns;
@@ -190,7 +195,7 @@ X = X(:,1:K+1); Xd = Xd(:,1:K*ns+1); a = a(1:K); aRaw = aRaw(1:K); amax = amax(1
 flag = flag(1:K); tC = tC(1:K); qpv = qpv(1:K); relaxed = relaxed(1:K); fallback = fallback(1:K);
 tireSlack = tireSlack(1:K); affinePeak = affinePeak(1:K); rolloutPeak = rolloutPeak(1:K); predErr = predErr(:,1:K);
 etaBoth = etaBoth(:,1:K*(ns+1)); qBoth = qBoth(:,1:K*(ns+1)); tBoth = tBoth(1:K*(ns+1));
-eta = zeros(2,size(Xd,2));                       % Phase 2 sampling convention
+eta = zeros(2,size(Xd,2));                       
 for ii = 1:size(Xd,2)
     kk = min(K,max(1,ceil((ii-1)/ns)));
     [eta(1,ii),eta(2,ii)] = tireUtil(Xd(:,ii),a(kk),p);
@@ -238,7 +243,7 @@ bineq = [vref+p.speedTolerance-avx; p.pathTolerance-aey; p.pathTolerance+aey; ..
          p.maxDa*ones(N,1)+prev; p.maxDa*ones(N,1)-prev; avx-p.minQPspeed];
 lb = [-maxA; zeros(2*N,1)]; ub = [maxA; Inf(2*N,1)];
 
-% [P3-1] Normalized forces q = [Fyf/(mu Fzf); Fxr/(mu Fzr); Fyr/(mu Fzr)] are
+% Normalized forces q = [Fyf/(mu Fzf); Fxr/(mu Fzr); Fyr/(mu Fzr)] are
 % linearized at the end of each stage: q_j+1 ~ qbar + C_j(x-xbar) + D_j(a-abar).
 % Front: |q_yf| <= eta*. Rear: inscribed M-gon, n_l'[q_xr;q_yr] <= eta* cos(pi/M).
 d = struct('relaxed',false,'slack',NaN,'affinePeak',NaN,'Xpred',NaN(6,N));
@@ -264,7 +269,7 @@ if p.useTireConstraints
 end
 [z,~,flag] = quadprog(H,f,Aineq,bineq,[],[],lb,ub,[],p.qpOpts);
 if p.useTireConstraints && ~validQP(z,flag,Aineq,bineq,lb,ub,p.qpTol)
-    % [P3-2] Recovery QP: only the tire inequalities are relaxed, with one
+    % Recovery QP: only the tire inequalities are relaxed, with one
     % nonnegative dimensionless slack per stage and penalty wTireSlack.
     d.relaxed = true;
     H = blkdiag(H0,2*p.wTireSlack*eye(N)); f = [f0; zeros(N,1)];
@@ -290,13 +295,13 @@ function ok = validQP(z,flag,A,b,lb,ub,tol)
 ok = flag>0 && ~isempty(z) && all(isfinite(z)) && max([0; A*z-b; lb-z; z-ub]) <= tol;
 end
 
-function q = normalizedForces(x,a,p)    % [P3-1] requested (unclipped) rear force
+function q = normalizedForces(x,a,p)   
 mu = friction(x(4),p);
 [Fyf,Fyr] = tires(x,p.Fscale*a,steer(x,p),mu,p);
 q = [Fyf/(mu*p.Fzf); p.Fscale*a/(mu*p.Fzr); Fyr/(mu*p.Fzr)];
 end
 
-%% ===================== PI tuning (Experiment 3) =====================
+%% ===================== PI tuning =====================
 function [Kp,Ki] = tunePI(pBase,out)
 % Two development roads that differ from the nominal evaluation road.
 q1 = pBase; q1.mode = 'PI'; q1.patchStart = 55; q1.patchEnd = 100; q1.muLow = 0.40; q1.Tfinal = 7.5;
@@ -342,7 +347,7 @@ m.LateralRMSE_m   = sqrt(mean(R.X(5,:).^2));
 m.PatchEntry_mps  = interp1(R.X(4,:),R.X(1,:),p.patchStart,'linear',NaN);
 m.PeakFrontUtil   = max(R.etaBoth(1,:));            % both sides of force steps
 m.PeakRearUtil    = max(R.etaBoth(2,:));
-m.FrontPctAbove095 = 100*mean(R.eta(1,:)>0.95);     % Phase 2 convention
+m.FrontPctAbove095 = 100*mean(R.eta(1,:)>0.95);     % 0.02-s plant samples
 m.RearPctAbove095 = 100*mean(R.eta(2,:)>0.95);
 m.ForceTV_N       = sum(abs(dF));
 m.MaxForceStep_N  = max(abs(dF));
@@ -374,7 +379,7 @@ function s = tstats(v,Ts)
 v = sort(v); s = [median(v), v(max(1,ceil(0.95*numel(v)))), v(end), sum(v>Ts), numel(v)];
 end
 
-%% ===================== Vehicle model (unchanged from Phase 2) =====================
+%% ===================== Vehicle model (dirrectly from Phase 2) =====================
 function dx = dyn(x,Fx,delta,mu,kappa,p)
 [FyF,FyR,Fx] = tires(x,Fx,delta,mu,p);
 vx = x(1); vy = x(2); r = x(3); ey = x(5); ep = x(6);
@@ -443,103 +448,47 @@ ef = abs(FyF)/(mu*p.Fzf); er = sqrt(Fx^2+FyR^2)/(mu*p.Fzr);
 qx = Fx/(mu*p.Fzr); qy = FyR/(mu*p.Fzr);   % rear normalized force components
 end
 
-%% ===================== Plotting (Phase 2 style) =====================
-function newFig(wIn,hIn,fs)
-figure('Color','w','Units','inches','Position',[1 1 wIn hIn], ...
-    'PaperPositionMode','auto','Renderer','painters','UserData',fs, ...
-    'DefaultAxesFontName','Times New Roman','DefaultTextFontName','Times New Roman', ...
-    'DefaultAxesFontSize',fs,'DefaultTextFontSize',fs, ...
-    'DefaultLineLineWidth',1.4,'DefaultStairLineWidth',1.3);
+%% ===================== Plotting =====================
+function plotFour(Rs,labels,styles,Rtgt,Rzero,useBoth,p,file)
+f = figure('Color','w','WindowStyle','normal','Units','inches','Position',[1 1 7.16 4.5], ...
+    'Resize','off','DefaultAxesFontName','Times New Roman','DefaultTextFontName','Times New Roman', ...
+    'DefaultAxesFontSize',10,'DefaultTextFontSize',10);
+tl = tiledlayout(f,2,2,'TileSpacing','compact','Padding','compact');
+ax = gobjects(1,4);
+for i = 1:4, ax(i) = nexttile(tl); hold(ax(i),'on'); grid(ax(i),'on'); box(ax(i),'on'); end
+h = gobjects(1,0);
+for i = 1:numel(Rs)
+    r = Rs{i}; st = styles{i};
+    h(end+1) = plot(ax(1),r.td,r.Xd(1,:),st{:}); %#ok<AGROW>
+    stairs(ax(2),r.t,[r.Fx r.Fx(end)],st{:});
+    plot(ax(3),r.td,r.Xd(5,:),st{:});
+    if useBoth, plot(ax(4),r.tBoth,r.etaBoth(2,:),st{:});   
+    else,       plot(ax(4),r.td,r.eta(2,:),st{:}); end       
 end
-
-function saveFig(file)
-[folder,base] = fileparts(file); fig = gcf; fs = fig.UserData;
-set(findall(fig,'-property','FontUnits'),'FontUnits','points');
-set(findall(fig,'-property','FontSize'),'FontSize',fs);
-drawnow;
-exportgraphics(fig,fullfile(folder,[base '.pdf']),'ContentType','vector','BackgroundColor','white');
-exportgraphics(fig,fullfile(folder,[base '.png']),'Resolution',300,'BackgroundColor','white');
+lab = labels;
+if ~isempty(Rzero)                                   % zero-force baseline (no force panel)
+    zs = {'--','Color',[0.15 0.15 0.15],'LineWidth',1.1};
+    h(end+1) = plot(ax(1),Rzero.td,Rzero.Xd(1,:),zs{:});
+    plot(ax(3),Rzero.td,Rzero.Xd(5,:),zs{:});
+    if useBoth, plot(ax(4),Rzero.tBoth,Rzero.etaBoth(2,:),zs{:});
+    else,       plot(ax(4),Rzero.td,Rzero.eta(2,:),zs{:}); end
+    lab{end+1} = 'Zero force';
 end
-
-function styleAx(yl,ttl,xl)
-if nargin < 3, xl = 'Time (s)'; end
-grid on; box on; xlabel(xl); ylabel(yl); title(ttl,'FontWeight','normal');
+h(end+1) = plot(ax(1),Rtgt.td,arrayfun(@(s) speedRef(s,p),Rtgt.Xd(4,:)),'k-.','LineWidth',1.2);
+lab{end+1} = 'Target v_{ref}(s)';
+yline(ax(3),-1.5,'k:'); ylim(ax(3),[-3.6 0.5]);      % e_y stays negative on this left-hand curve
+yline(ax(4),0.95,'k:'); ylim(ax(4),[0.4 1.02]);      % zoom on the 0.95 margin
+title(ax(1),'(a) Longitudinal speed');                      ylabel(ax(1),'v_x (m/s)');
+title(ax(2),'(b) Optimized rear force');                    ylabel(ax(2),'F_{x,r} (N)');
+title(ax(3),'(c) Cross-track error (1.5-m target)');     ylabel(ax(3),'e_y (m)');
+title(ax(4),'(d) Rear tire utilization (0.95 margin)');     ylabel(ax(4),'\eta_r (-)');
+for i = 1:4, xlim(ax(i),[0 p.Tfinal]); xlabel(ax(i),'Time (s)'); end
+if numel(h) == 7    % row 1: final, PI, zero force, target; row 2: preliminary tunings
+    k = [4 5 6 7 1 2 3]; h = h(k); lab = lab(k);
 end
-
-function [lab,S] = ctrlStyles
-lab = {'Phase 2 MPC','Matched-steering MPC','Final MPC','Reactive PI'};
-S = {{'-', 'Color',[0.55 0.55 0.55],'LineWidth',1.3}, {'--','Color',[0.85 0.45 0.10]}, ...
-     {'-', 'Color',[0.10 0.30 0.75],'LineWidth',1.8}, {':', 'Color',[0.75 0.10 0.15],'LineWidth',1.6}};
-end
-
-function shadePatch(p,yl)          % grey band over the nominal low-friction patch
-patch([p.patchStart p.patchEnd p.patchEnd p.patchStart],[yl(1) yl(1) yl(2) yl(2)], ...
-    [0.88 0.88 0.88],'EdgeColor','none','HandleVisibility','off');
-end
-
-function plotComparison(R,names,p,out)    % Fig. 4 of the final report (full width)
-[lab,S] = ctrlStyles; newFig(7.16,5.0,10);
-tl = tiledlayout(3,2,'TileSpacing','compact','Padding','compact');
-ax = nexttile; hold on; yl = [16.4 20.6]; shadePatch(p,yl);
-for i = 1:4, r = R.(names{i}); plot(r.Xd(4,:),r.Xd(1,:),S{i}{:}); end
-ss = 0:0.25:115; plot(ss,arrayfun(@(s) speedRef(s,p),ss),'k-.','LineWidth',1.0);
-ylim(yl); xlim([0 115]); styleAx('v_x (m/s)','(a) Speed along the path','Path progress s (m)');
-text(67.5,16.62,'\mu = 0.35 patch','HorizontalAlignment','center','FontSize',9);
-nexttile; hold on;
-for i = 1:4, r = R.(names{i}); plot(r.td,r.Xd(5,:),S{i}{:}); end
-yline(p.pathTolerance,'k:','LineWidth',1.0); yline(-p.pathTolerance,'k:','LineWidth',1.0);
-xlim([0 p.Tfinal]); styleAx('e_y (m)','(b) Cross-track error (\pm1.5-m target)');
-nexttile; hold on;
-for i = 1:4, r = R.(names{i}); plot(r.tBoth,r.etaBoth(2,:),S{i}{:}); end
-yline(0.95,'k:','LineWidth',1.0); xlim([0 p.Tfinal]); ylim([0.4 1.02]);
-styleAx('\eta_r (-)','(c) Rear tire utilization');
-nexttile; hold on;
-for i = 1:4, r = R.(names{i}); plot(r.tBoth,r.etaBoth(1,:),S{i}{:}); end
-yline(0.95,'k:','LineWidth',1.0); xlim([0 p.Tfinal]); ylim([0.4 1.02]);
-styleAx('\eta_f (-)','(d) Front tire utilization');
-nexttile; hold on;
-for i = 1:4, r = R.(names{i}); stairs(r.t,[r.Fx r.Fx(end)],S{i}{:}); end
-xlim([0 p.Tfinal]); styleAx('F_{x,r} (N)','(e) Rear longitudinal force');
-nexttile; hold on;                 % rear friction circle (timing is printed, not plotted)
-th = linspace(0,2*pi,361); M = p.polySides; thv = (0:M)*2*pi/M;
-plot(cos(th),sin(th),'k-','LineWidth',0.8);
-plot(0.95*cos(thv),0.95*sin(thv),'k:','LineWidth',1.0);       % inscribed 0.95 polygon
-for i = 1:4, r = R.(names{i}); plot(r.qBoth(1,:),r.qBoth(2,:),S{i}{:}); end
-axis equal; xlim([-1.05 1.05]); ylim([-0.3 1.05]);
-styleAx('F_{y,r}/(\mu F_{z,r}) (-)','(f) Rear friction circle','F_{x,r}/(\mu F_{z,r}) (-)');
-lg = legend(ax,[lab {'Reference v_{ref}(s)'}],'Orientation','horizontal','NumColumns',5);
+lg = legend(ax(1),h,lab,'Orientation','horizontal','NumColumns',4,'Box','off');
 lg.Layout.Tile = 'north';
-saveFig(fullfile(out,'ME597_Phase3_Comparison.png'));
-end
-
-function plotDesign(TD,p,out)      % Fig. 3 of the final report (single column)
-newFig(3.5,2.6,9); hold on;
-xl = [0.90 0.985]; yl = [1.15 1.70];
-patch([xl(1) 0.95 0.95 xl(1)],[yl(1) yl(1) p.pathTolerance p.pathTolerance], ...
-    [0.88 0.95 0.88],'EdgeColor','none','HandleVisibility','off');
-xline(0.95,'k:'); yline(p.pathTolerance,'k:');
-cols = [0.55 0.55 0.55; 0.10 0.30 0.75; 0.75 0.10 0.15]; mk = {'o','s','^'};
-keList = unique(TD.ke)'; etaKey = [NaN 0.95 0.90];
-for i = 1:3
-    for j = 1:3
-        if isnan(etaKey(j)), sel = TD.ke==keList(i) & isnan(TD.etaMax);
-        else, sel = TD.ke==keList(i) & TD.etaMax==etaKey(j); end
-        plot(TD.PeakRear(sel),TD.MaxAbsEy_m(sel),mk{j},'Color',cols(i,:), ...
-            'MarkerFaceColor',cols(i,:),'MarkerSize',6,'HandleVisibility','off');
-        if TD.RecoveryQPs(sel) > 0
-            text(TD.PeakRear(sel)+0.002,TD.MaxAbsEy_m(sel)+0.02,sprintf('%d',TD.RecoveryQPs(sel)), ...
-                'FontSize',7,'Color',cols(i,:));
-        end
-    end
-end
-sel = TD.ke==0.045 & TD.etaMax==0.95;            % selected final design
-plot(TD.PeakRear(sel),TD.MaxAbsEy_m(sel),'ko','MarkerSize',12,'LineWidth',1.2,'HandleVisibility','off');
-h = gobjects(1,6);
-for i = 1:3, h(i) = plot(NaN,NaN,'s','Color',cols(i,:),'MarkerFaceColor',cols(i,:)); end
-for j = 1:3, h(3+j) = plot(NaN,NaN,mk{j},'Color','k'); end
-legend(h,{'k_e = 0.030','k_e = 0.045','k_e = 0.060','No tire constr.','\eta^* = 0.95','\eta^* = 0.90'}, ...
-    'NumColumns',3,'Location','northoutside','FontSize',7);
-xlim(xl); ylim(yl);
-styleAx('Max |e_y| (m)','','Peak rear utilization \eta_r (-)');
-saveFig(fullfile(out,'ME597_Phase3_DesignStudy.png'));
+set(findall(f,'-property','FontSize'),'FontSize',10); drawnow;
+exportgraphics(f,[file '.pdf'],'ContentType','vector');
+exportgraphics(f,[file '.png'],'Resolution',300);
 end
